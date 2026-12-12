@@ -1,12 +1,12 @@
 """
-SQLAlchemy models for the CertiGenius application.
+SQLAlchemy models for the CertGen application.
 Uses declarative_base() for Streamlit compatibility (no Flask dependency).
 """
 import json
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, ForeignKey, Integer, String, Text, create_engine
+    Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String, Text, create_engine
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -45,6 +45,21 @@ def _normalize_position(pos):
         "participation": "participation", "participant": "participation",
     }
     return mapping.get(s, s)
+
+
+class StoredFile(Base):
+    """Binary blob stored in the database (templates and generated PDFs).
+
+    Serverless platforms have an ephemeral filesystem, so uploaded template
+    images and generated certificates are kept here and referenced by a
+    ``db://<id>`` path on Template/Certificate rows.
+    """
+    __tablename__ = "stored_files"
+
+    id = Column(Integer, primary_key=True)
+    filename = Column(String(300), default="")
+    mime = Column(String(100), default="application/octet-stream")
+    data = Column(LargeBinary, nullable=False)
 
 
 class TemplateGroup(Base):

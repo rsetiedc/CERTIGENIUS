@@ -8,9 +8,12 @@ import os
 import io
 from collections import Counter
 
-import fitz  # PyMuPDF for PDF editing
+try:
+    import fitz  # PyMuPDF for PDF template editing (optional in serverless deployments)
+except ImportError:  # pragma: no cover - depends on the deployment
+    fitz = None
+
 from PIL import Image, ImageDraw, ImageFont
-import qrcode
 
 from config import Config
 
@@ -30,6 +33,24 @@ def _get_font(font_path, size):
     return _font_cache[cache_key]
 
 
+def _get_liberation_bold_italic():
+    """Resolve the Liberation Serif Bold Italic font file.
+
+    Spec: /usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf
+    with the project-bundled fonts/LiberationSerif-BoldItalic.ttf as fallback.
+    """
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+        os.path.join(base_dir, "fonts", "LiberationSerif-BoldItalic.ttf"),
+        "fonts/LiberationSerif-BoldItalic.ttf",
+    ]
+    for p in candidates:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
 def _get_available_fonts():
     """Return a list of available font paths, preferring common system fonts.
     Prioritizes Liberation Serif Bold Italic when available."""
@@ -40,6 +61,7 @@ def _get_available_fonts():
     font_candidates = [
         # Project font (preferred) - Liberation Serif Bold Italic
         liberation_bold_italic,
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
         # macOS
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/Helvetica.ttf",
@@ -63,6 +85,35 @@ def _get_available_fonts():
             available.append(font_path)
 
     return available
+
+
+# Certificate typography spec (single source of truth).
+NEAR_BLACK = (20, 20, 20)
+NAME_START_SIZE = 70
+NAME_MAX_WIDTH = 1150
+EVENT_START_SIZE = 70
+EVENT_MAX_WIDTH = 1400
+DATE_START_SIZE = 44
+DATE_MAX_WIDTH = 700
+PRIZE_START_SIZE = 44
+PRIZE_MAX_WIDTH = 500
+
+
+def _fit_font_to_width(draw, text, font_path, start_size, max_width, min_size=18):
+    """Pick the largest font size (starting at start_size) whose rendered
+    width fits within max_width. Returns (font, size)."""
+    size = start_size
+    while size > min_size:
+        font = _get_font(font_path, size)
+        try:
+            bbox = draw.textbbox((0, 0), text, font=font)
+            w = bbox[2] - bbox[0]
+        except Exception:
+            break
+        if w <= max_width:
+            return font, size
+        size -= 2
+    return _get_font(font_path, min_size), min_size
 
 
 def _get_bold_font(font_path):
@@ -146,7 +197,7 @@ def _erase_text_area(draw, img, text_x, text_y, text_width, text_height, padding
 
 
 def generate_from_image_template(
-    template_path, output_path, data, placeholders=None, dpi=300, qr_data=None
+    template_path, output_path, data, placeholders=None, dpi=300
 ):
     """
     Generate a certificate from an image template by drawing text on it.
@@ -168,12 +219,36 @@ def generate_from_image_template(
 
     width, height = img_rgb.size
 
-    # Get available fonts
+    # Typography spec: Liberation Serif Bold Italic + near-black for all fields.
+    spec_font = _get_liberation_bold_italic()
     fonts = _get_available_fonts()
-    primary_font = fonts[0] if fonts else None
+    primary_font = spec_font or (fonts[0] if fonts else None)
+    ink = NEAR_BLACK
+    # Spec pixel boxes were measured on 2000px-wide templates; scale for others.
+    scale = width / 2000.0
+
+    def _clean_date(v):
+        val_str = str(v).strip()
+        for time_pattern in [" 00:00:00", "T00:00:00", " 00:00", "T00:00"]:
+            if time_pattern in val_str:
+                val_str = val_str.replace(time_pattern, "")
+        return val_str.strip()
+
+    def _field_box(field_name, start_size, max_w):
+        fn = (field_name or "").lower()
+        if fn in ("participant_name", "name"):
+            return start_size if start_size else NAME_START_SIZE, int(NAME_MAX_WIDTH * scale)
+        if fn in ("event_name", "event"):
+            return start_size if start_size else EVENT_START_SIZE, int(EVENT_MAX_WIDTH * scale)
+        if fn == "date":
+            return start_size if start_size else DATE_START_SIZE, int(DATE_MAX_WIDTH * scale)
+        if fn == "prize_position":
+            return start_size if start_size else PRIZE_START_SIZE, int(PRIZE_MAX_WIDTH * scale)
+        return start_size or 36, int(max_w)
 
     if placeholders:
-        # Use predefined placeholder positions
+        # Use predefined placeholder positions, but enforce the spec
+        # font (Liberation Serif Bold Italic) and near-black ink.
         for ph in placeholders:
             field_name = ph.get("field", "")
             value = data.get(field_name, "")
@@ -181,30 +256,24 @@ def generate_from_image_template(
             if not value:
                 continue
 
-            # Position and styling from placeholder definition
+            if field_name.lower() == "date":
+                value = _clean_date(value)
+                if not value:
+                    continue
+            value = str(value)
+
+            # Position from placeholder definition; style from spec.
             x = ph.get("x", width // 2)
             y = ph.get("y", height // 2)
-            font_size = ph.get("font_size", 36)
-            color = ph.get("color", (0, 0, 0, 255))
+            req_size = ph.get("font_size", 0) or None
             alignment = ph.get("alignment", "center")
-            font_path = ph.get("font_path", primary_font)
+            font_path = primary_font
 
-            if isinstance(color, str):
-                # Parse hex color
-                color = color.lstrip("#")
-                color = tuple(int(color[i : i + 2], 16) for i in (0, 2, 4))
-
-            if len(color) == 4:
-                color = color[:3]  # Strip alpha for RGB mode
-
-            # If it's prize_position, event_name, or date, render it bold
-            if field_name.lower() in ("prize_position", "event_name", "date"):
-                font_path = _get_bold_font(font_path)
-
-            font = _get_font(font_path, font_size)
+            start_size, max_w = _field_box(field_name, req_size, EVENT_MAX_WIDTH * scale)
+            font, _ = _fit_font_to_width(draw, value, font_path, start_size, max_w)
 
             # Handle text drawing with alignment
-            bbox = draw.textbbox((0, 0), str(value), font=font)
+            bbox = draw.textbbox((0, 0), value, font=font)
             text_width = bbox[2] - bbox[0]
             text_height = bbox[3] - bbox[1]
 
@@ -219,7 +288,7 @@ def generate_from_image_template(
 
             # Erase any placeholder text at this position before drawing
             _erase_text_area(draw, img_rgb, text_x, text_y, text_width, text_height)
-            draw.text((text_x, text_y), str(value), fill=color, font=font)
+            draw.text((text_x, text_y), value, fill=ink, font=font)
     else:
         # Auto-position placeholders with smart layout
         # First, attempt to detect dashed lines in the image
@@ -271,130 +340,215 @@ def generate_from_image_template(
             return valid_lines
 
         detected_lines = detect_dashed_lines(img_rgb)
-        font_size = min(width // 20, 60)
-        font = _get_font(primary_font, font_size) if primary_font else ImageFont.load_default()
 
-        # Draw each field with automatic positioning
+        # Spec layout, measured on 2000x1414 templates (proportional so any
+        # template size works). Reference line rows:
+        #   name solid line  ~y=746, event dashed ~y=895, date dashes ~y=1159,
+        #   prize blank      ~y=803 (winner templates only).
         center_x = width // 2
-        start_y = int(height * 0.45)  # Start lower to avoid header overlap
-
-        special_fields = {
-            "participant_name": {"size": font_size + 20, "y_offset": 0, "bold": False},
-            "prize_position": {"size": font_size, "y_offset": font_size + 30, "bold": True},
-            "event_name": {"size": font_size, "y_offset": 2 * (font_size + 30), "bold": True},
-            "date": {"size": font_size, "y_offset": 3 * (font_size + 30), "bold": True},
-        }
-
+        name_line_y = detected_lines[0] if len(detected_lines) >= 1 else int(height * 0.5275)
+        # Prefer detected lines, else proportional guesses.
         if len(detected_lines) >= 3:
-            # We found placeholder lines, map specific fields to them
-            field_mapping = []
-            if len(detected_lines) == 3:
-                # Typical: Name, Event, Date
-                field_mapping = [("participant_name", 0), ("event_name", 1), ("date", 2)]
-                # If there's a prize position, append it to event name so it's printed
-                if "prize_position" in data and str(data["prize_position"]).strip() not in ["", "None", "Participation"]:
-                    if "event_name" in data:
-                        data["event_name"] = f"{data['prize_position']} - {data['event_name']}"
-            else:
-                # Name, Prize, Event, Date (if 4 or more lines)
-                field_mapping = [("participant_name", 0), ("prize_position", 1), ("event_name", 2), ("date", 3)]
-
-            for field_name, line_idx in field_mapping:
-                if line_idx >= len(detected_lines):
-                    continue
-                    
-                value = data.get(field_name)
-                if not value or not str(value).strip():
-                    continue
-
-                if field_name.lower() == "date":
-                    val_str = str(value).strip()
-                    for time_pattern in [" 00:00:00", "T00:00:00", " 00:00", "T00:00"]:
-                        if time_pattern in val_str:
-                            val_str = val_str.replace(time_pattern, "")
-                    value = val_str.strip()
-
-                field_config = special_fields.get(field_name.lower(), {"size": font_size, "y_offset": 0, "bold": False})
-                use_size = field_config.get("size", font_size)
-                use_bold = field_config.get("bold", False)
-
-                font_to_use = _get_bold_font(primary_font) if (use_bold and primary_font) else primary_font
-                use_font = _get_font(font_to_use, use_size) if font_to_use else ImageFont.load_default()
-
-                bbox = draw.textbbox((0, 0), str(value), font=use_font)
-                text_width = bbox[2] - bbox[0]
-                text_height = bbox[3] - bbox[1]
-                
-                text_x = center_x - text_width // 2
-                text_y = detected_lines[line_idx] - text_height - 10  # Place slightly above the line
-
-                draw.text(
-                    (text_x, text_y),
-                    str(value),
-                    fill=(0, 0, 0, 255),
-                    font=use_font,
-                )
-
+            event_line_y = detected_lines[-2]
+            date_line_y = detected_lines[-1]
         else:
-            # Fallback if lines not detected
-            start_y = int(height * 0.45)
-            # Only print core fields to avoid messy overlap
-            core_fields = ["participant_name", "prize_position", "event_name", "date"]
-            
-            for i, field_name in enumerate(core_fields):
-                value = data.get(field_name)
-                if not value or not str(value).strip():
-                    continue
-                
-                if field_name == "prize_position" and str(value).strip().lower() in ["participation", "none"]:
-                    continue
+            event_line_y = int(height * 0.6330)
+            date_line_y = int(height * 0.8200)
+        prize_line_y = int(height * 0.5680)
 
-                field_config = special_fields.get(field_name.lower(), {"size": font_size, "y_offset": 0, "bold": False})
-                use_size = field_config.get("size", font_size)
-                use_bold = field_config.get("bold", False)
+        name_max_w = int(NAME_MAX_WIDTH * scale)
+        event_max_w = int(EVENT_MAX_WIDTH * scale)
+        date_max_w = int(DATE_MAX_WIDTH * scale)
+        prize_max_w = int(PRIZE_MAX_WIDTH * scale)
+        name_start = int(NAME_START_SIZE * scale) or NAME_START_SIZE
+        event_start = int(EVENT_START_SIZE * scale) or EVENT_START_SIZE
+        date_start = int(DATE_START_SIZE * scale) or DATE_START_SIZE
+        prize_start = int(PRIZE_START_SIZE * scale) or PRIZE_START_SIZE
 
-                if field_name.lower() == "date":
-                    val_str = str(value).strip()
-                    for time_pattern in [" 00:00:00", "T00:00:00", " 00:00", "T00:00"]:
-                        if time_pattern in val_str:
-                            val_str = val_str.replace(time_pattern, "")
-                    value = val_str.strip()
+        def _printed_content_bottom(line_y, cx):
+            """Lowest row of printed artwork above a line, near its center."""
+            try:
+                gray = img_rgb.convert("L")
+                gp = gray.load()
+                x0 = max(0, cx - int(500 * scale))
+                x1 = min(width, cx + int(500 * scale))
+                for yy in range(line_y - 6, max(0, line_y - int(220 * scale)), -1):
+                    count = sum(1 for xx in range(x0, x1, 3) if gp[xx, yy] < 150)
+                    if count > 2:
+                        return yy
+            except Exception:
+                pass
+            return None
 
-                if field_name.lower() in special_fields:
-                    y_offset = special_fields[field_name.lower()]["y_offset"]
-                else:
-                    y_offset = 4 * (font_size + 30) + (font_size + 20) * i
+        def _draw_on_line(text, line_y, start_size, max_w,
+                          min_gap_above=0, fit_w=None, centered_at=None):
+            """Draw text resting just above the underline at line_y.
 
-                font_to_use = _get_bold_font(primary_font) if (use_bold and primary_font) else primary_font
-                use_font = _get_font(font_to_use, use_size) if font_to_use else ImageFont.load_default()
+            The rule stays intact underneath, like writing on ruled paper.
+            Shrinks from start_size until the text fits max_w (and fit_w when
+            given) and keeps a real gap below the printed text above it.
+            """
+            allowed = max_w if fit_w is None else min(max_w, fit_w)
+            cx = centered_at if centered_at is not None else center_x
+            size = start_size
+            min_size = max(14, int(18 * scale))
+            fixed_bottom = line_y - int(95 * scale)
+            if min_gap_above:
+                content_bottom = _printed_content_bottom(line_y, cx)
+                if content_bottom is not None:
+                    fixed_bottom = max(fixed_bottom, content_bottom + int(2 * scale))
+            while True:
+                font = _get_font(primary_font, size) if primary_font else ImageFont.load_default()
+                bbox = draw.textbbox((0, 0), text, font=font)
+                tw = bbox[2] - bbox[0]
+                ink_top = line_y - 3 - bbox[3] + bbox[1]
+                fits_w = tw <= allowed
+                fits_h = (ink_top >= fixed_bottom) if min_gap_above else True
+                if (fits_w and fits_h) or size <= min_size:
+                    break
+                size -= 2
+            # Center the ink (not the advance box) and rest the whole glyph,
+            # descenders included, just above the rule so nothing crosses it.
+            tx = cx - tw // 2 - bbox[0]
+            ty = line_y - 3 - bbox[3]
+            draw.text((tx, ty), text, fill=ink, font=font)
+            return size
 
-                bbox = draw.textbbox((0, 0), str(value), font=use_font)
-                text_width = bbox[2] - bbox[0]
-                text_x = center_x - text_width // 2
-                text_y = start_y + y_offset
+        # ---------- 1. Participant Name ----------
+        # Liberation Serif Bold Italic, starts at 70pt, shrinks to fit 1150px box.
+        name_val = (data.get("participant_name") or data.get("Participant Name")
+                    or data.get("Name") or data.get("name") or "")
+        name_val = str(name_val).strip()
+        if name_val and primary_font:
+            _draw_on_line(name_val, name_line_y, name_start, name_max_w)
 
-                draw.text(
-                    (text_x, text_y),
-                    str(value),
-                    fill=(0, 0, 0, 255),
-                    font=use_font,
+        # ---------- 2. Prize position (winner templates only) ----------
+        # Same family. Rendered ONLY when the template has an inline
+        # "For securing ___ place" blank: detected as a long contiguous dark
+        # run near prize_line_y (body copy yields only short glyph runs).
+        prize_val = str(data.get("prize_position", "") or "").strip()
+        if (prize_val and prize_val.lower() not in ("", "none", "participation", "participant")
+                and primary_font):
+            try:
+                gray_probe = img_rgb.convert("L")
+                gp = gray_probe.load()
+                py = max(0, min(height - 1, prize_line_y))
+                y0, y1 = max(0, py - 45), min(height, py + 46)
+                # Column profile over the band: dash-only columns are dark on
+                # just a few rows (thin rule), while body-copy columns are
+                # dark on many rows (tall glyphs). The blank is a wide span
+                # of dash-only columns; plain sentences have none.
+                xa, xb = int(width * 0.15), int(width * 0.85)
+                prof = []
+                for x in range(xa, xb):
+                    c = 0
+                    for y in range(y0, y1):
+                        if gp[x, y] < 150:
+                            c += 1
+                    prof.append(c)
+                spans, cur, gap = [], None, 0
+                for i, c in enumerate(prof):
+                    if 1 <= c <= 6:
+                        if cur is None:
+                            cur = [i, i]
+                        elif gap > 15:
+                            spans.append(tuple(cur))
+                            cur = [i, i]
+                        else:
+                            cur[1] = i
+                        gap = 0
+                    elif c == 0:
+                        gap += 1
+                        if gap > 15 and cur is not None:
+                            spans.append(tuple(cur))
+                            cur = None
+                    else:
+                        if cur is not None:
+                            spans.append(tuple(cur))
+                            cur = None
+                        gap = 0
+                if cur is not None:
+                    spans.append(tuple(cur))
+                blank = None
+                if spans:
+                    s = max(spans, key=lambda t: t[1] - t[0])
+                    bw = s[1] - s[0]
+                    dashcols = sum(1 for i in range(s[0], s[1] + 1) if 1 <= prof[i] <= 6)
+                    if bw >= int(250 * scale) and dashcols >= 0.5 * bw:
+                        bx0, bx1 = xa + s[0], xa + s[1]
+                        besty, bestc = py, -1
+                        for y in range(y0, y1):
+                            cc = sum(1 for x in range(bx0, bx1 + 1) if gp[x, y] < 150)
+                            if cc > bestc:
+                                bestc, besty = cc, y
+                        blank = (bx0, bx1, besty)
+            except Exception:
+                blank = None
+            if blank is not None:
+                bx0, bx1, by = blank
+                # Same fill-in style as name/event: sit on the blank's dashes,
+                # erasing only the segment beneath the value.
+                _draw_on_line(
+                    prize_val, by, prize_start, prize_max_w,
+                    fit_w=(bx1 - bx0) - int(20 * scale),
+                    centered_at=(bx0 + bx1) // 2,
                 )
 
-    if qr_data:
-        qr = qrcode.QRCode(version=1, box_size=10, border=1)
-        qr.add_data(qr_data)
-        qr.make(fit=True)
-        qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-        
-        # Calculate QR code size and position (bottom right corner)
-        # Using roughly 15% of width for the QR code size
-        qr_size = int(width * 0.15)
-        qr_img = qr_img.resize((qr_size, qr_size), Image.Resampling.LANCZOS)
-        
-        # Position at ~82% width, ~74% height to match the PDF coordinates roughly
-        qr_x = int(width * 0.816)
-        qr_y = int(height * 0.737)
-        img_rgb.paste(qr_img, (qr_x, qr_y))
+        # ---------- 3. Event Name ----------
+        # Liberation Serif Bold Italic, starts at 58pt, shrinks to fit 1400px
+        # width and to stay below the fixed printed text above it.
+        event_val = (data.get("event_name") or data.get("Event")
+                     or data.get("event") or data.get("Event Name") or "")
+        event_val = str(event_val).strip()
+        if event_val and primary_font:
+            _draw_on_line(event_val, event_line_y, event_start,
+                          event_max_w, min_gap_above=1)
+
+        # ---------- 4. Date ----------
+        # Liberation Serif Bold Italic, starts at 44pt, shrinks to fit the
+        # date dash box (~700px at reference scale).
+        date_val = _clean_date(data.get("date") or data.get("Date") or "")
+        if date_val and primary_font:
+            # Detect the date dash segment on this row to center within it.
+            try:
+                gray = img_rgb.convert("L")
+                gpix = gray.load()
+                y = max(0, min(height - 1, date_line_y))
+                runs, cur = [], None
+                for x in range(width):
+                    if gpix[x, y] < 150:
+                        if cur is None:
+                            cur = [x, x]
+                        else:
+                            cur[1] = x
+                    elif cur is not None:
+                        runs.append(tuple(cur))
+                        cur = None
+                if cur is not None:
+                    runs.append(tuple(cur))
+                dash = max(runs, key=lambda r: r[1] - r[0]) if runs else None
+            except Exception:
+                dash = None
+            if dash and (dash[1] - dash[0]) > int(200 * scale):
+                dx0, dx1 = dash
+                dcx = (dx0 + dx1) // 2
+                allowed = min(date_max_w, (dx1 - dx0) - int(20 * scale))
+                size = date_start
+                min_size = max(12, int(16 * scale))
+                while True:
+                    font = _get_font(primary_font, size)
+                    bbox = draw.textbbox((0, 0), date_val, font=font)
+                    tw = bbox[2] - bbox[0]
+                    if tw <= allowed or size <= min_size:
+                        break
+                    size -= 2
+                tx = dcx - tw // 2 - bbox[0]
+                ty = y - 4 - bbox[3]
+                draw.text((tx, ty), date_val, fill=ink, font=font)
+            else:
+                _draw_on_line(date_val, date_line_y, date_start,
+                              date_max_w)
+
 
     # Ensure output directory exists
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -404,7 +558,7 @@ def generate_from_image_template(
 
 
 def generate_from_pdf_template(
-    template_path, output_path, data, placeholders=None, qr_data=None
+    template_path, output_path, data, placeholders=None
 ):
     """
     Generate a certificate from a PDF template using PyMuPDF (fitz).
@@ -417,58 +571,83 @@ def generate_from_pdf_template(
                followed by a continuation line of underscores
       - Date: "held on ______ ."
     """
+    if fitz is None:
+        raise RuntimeError(
+            "PDF templates are not supported in this deployment. Upload PNG or JPG templates instead."
+        )
+
     doc = fitz.open(template_path)
     page = doc[0]
 
     # Get absolute base directory of the project
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # --- Register the official Niconne-Regular font for participant name ---
+    # --- Typography spec: Liberation Serif Bold Italic, near-black (20,20,20) ---
+    spec_candidates = [
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+        os.path.join(base_dir, "fonts", "LiberationSerif-BoldItalic.ttf"),
+        "fonts/LiberationSerif-BoldItalic.ttf",
+    ]
     script_font_name = "helv"
-    niconne_font = None
-    # Check both current directory and absolute path paths
-    for font_path in [
-        os.path.join(base_dir, "fonts", "Niconne-Regular.ttf"),
-        "fonts/Niconne-Regular.ttf"
-    ]:
-        if os.path.exists(font_path):
-            try:
-                page.insert_font(fontname="Niconne", fontfile=font_path)
-                script_font_name = "Niconne"
-                niconne_font = fitz.Font(fontfile=font_path)
-                break
-            except Exception:
-                pass
-
-    # --- Register the official Montserrat-Regular font for body text ---
+    niconne_font = None  # reused as the spec-font measurer
     body_render_font = "helv"
     montserrat_font = None
-    for font_path in [
-        os.path.join(base_dir, "fonts", "Montserrat-Regular.ttf"),
-        "fonts/Montserrat-Regular.ttf"
-    ]:
+    body_render_font_bold = "hebo"  # fallback built-in Helvetica Bold
+    spec_registered = False
+    for font_path in spec_candidates:
         if os.path.exists(font_path):
             try:
-                page.insert_font(fontname="Montserrat", fontfile=font_path)
-                body_render_font = "Montserrat"
-                montserrat_font = fitz.Font(fontfile=font_path)
+                page.insert_font(fontname="LiberationBI", fontfile=font_path)
+                script_font_name = "LiberationBI"
+                body_render_font = "LiberationBI"
+                body_render_font_bold = "LiberationBI"
+                niconne_font = fitz.Font(fontfile=font_path)
+                montserrat_font = niconne_font
+                spec_registered = True
                 break
             except Exception:
                 pass
 
-    # --- Register the official Montserrat-Bold font for bold body text ---
-    body_render_font_bold = "hebo"  # 'hebo' is the valid built-in Helvetica Bold name in PyMuPDF
-    for font_path in [
-        os.path.join(base_dir, "fonts", "Montserrat-Bold.ttf"),
-        "fonts/Montserrat-Bold.ttf"
-    ]:
-        if os.path.exists(font_path):
-            try:
-                page.insert_font(fontname="MontserratBold", fontfile=font_path)
-                body_render_font_bold = "MontserratBold"
-                break
-            except Exception:
-                pass
+    # Legacy fallbacks (kept only if the spec font is unavailable).
+    if not spec_registered:
+        for font_path in [
+            os.path.join(base_dir, "fonts", "Niconne-Regular.ttf"),
+            "fonts/Niconne-Regular.ttf"
+        ]:
+            if os.path.exists(font_path):
+                try:
+                    page.insert_font(fontname="Niconne", fontfile=font_path)
+                    script_font_name = "Niconne"
+                    niconne_font = fitz.Font(fontfile=font_path)
+                    break
+                except Exception:
+                    pass
+        for font_path in [
+            os.path.join(base_dir, "fonts", "Montserrat-Regular.ttf"),
+            "fonts/Montserrat-Regular.ttf"
+        ]:
+            if os.path.exists(font_path):
+                try:
+                    page.insert_font(fontname="Montserrat", fontfile=font_path)
+                    body_render_font = "Montserrat"
+                    montserrat_font = fitz.Font(fontfile=font_path)
+                    break
+                except Exception:
+                    pass
+        for font_path in [
+            os.path.join(base_dir, "fonts", "Montserrat-Bold.ttf"),
+            "fonts/Montserrat-Bold.ttf"
+        ]:
+            if os.path.exists(font_path):
+                try:
+                    page.insert_font(fontname="MontserratBold", fontfile=font_path)
+                    body_render_font_bold = "MontserratBold"
+                    break
+                except Exception:
+                    pass
+
+    # Near-black ink per spec: RGB (20, 20, 20) -> 0..1 range for PyMuPDF.
+    SPEC_INK = (20 / 255, 20 / 255, 20 / 255)
 
     def get_text_width(text, is_script=False, size=12):
         """Measure text width using loaded TTF files, falling back to base-14 Helvetica."""
@@ -545,20 +724,29 @@ def generate_from_pdf_template(
     date_val = data.get("Date") or data.get("date") or ""
 
     body_fontsize = 13.1
+    # Spec sizes for PDF templates (points): name starts at 70pt and shrinks
+    # to fit its box; event starts at 58pt and shrinks to fit width / height.
+    NAME_SPEC_START = 70
+    EVENT_SPEC_START = 58
 
     # ---------- 1. Participant Name ----------
     if participant_name and name_span:
         name_str = str(participant_name).strip()
         nb = name_span["bbox"]  # (x0, y0, x1, y1)
 
-        # Auto-size to fit within the placeholder width (with margin)
+        # Auto-size to fit within the placeholder width (with margin),
+        # starting at the 70pt spec size.
         available_width = (nb[2] - nb[0]) - 40
-        name_font_size = 24  # fallback minimum
-        for test_size in [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 18, 16]:
-            tw = get_text_width(name_str, is_script=True, size=test_size)
+        name_font_size = 16  # fallback minimum
+        size = NAME_SPEC_START
+        while size > 16:
+            tw = get_text_width(name_str, is_script=True, size=size)
             if tw <= available_width:
-                name_font_size = test_size
+                name_font_size = size
                 break
+            size -= 2
+        else:
+            name_font_size = 16
 
         # Erase the full underscore area
         page.draw_rect(
@@ -577,7 +765,7 @@ def generate_from_pdf_template(
             fontname=script_font_name,
             fontsize=name_font_size,
             align=1,  # fitz.TEXT_ALIGN_CENTER
-            color=(0, 0, 0),
+            color=SPEC_INK,
         )
 
     # ---------- 2. Event Name ----------
@@ -625,19 +813,32 @@ def generate_from_pdf_template(
 
         # Build the combined text: prefix + event name
         combined_text = prefix + event_str
-        
+
+        # Spec: start at 58pt, shrink to fit width and the box height so the
+        # text stays below the fixed printed text above it.
+        event_font_size = EVENT_SPEC_START
+        size = EVENT_SPEC_START
+        while size > 10:
+            tw = get_text_width(combined_text, is_script=False, size=size)
+            if tw <= (max_line_width - 10):
+                event_font_size = size
+                break
+            size -= 2
+        else:
+            event_font_size = 10
+
         # Determine a bounding box spanning from line 1 to line 2 (if present)
         top_y = eb1[1] - 5
         bottom_y = eb2[3] + 5 if eb2 else eb1[3] + 15
         rect = fitz.Rect(line_left, top_y, line_right, bottom_y)
-        
+
         page.insert_textbox(
             rect,
             combined_text,
             fontname=body_render_font_bold,
-            fontsize=body_fontsize,
+            fontsize=event_font_size if spec_registered else body_fontsize,
             align=1,  # fitz.TEXT_ALIGN_CENTER
-            color=(0, 0, 0),
+            color=SPEC_INK,
         )
 
     # ---------- 3. Date ----------
@@ -678,21 +879,8 @@ def generate_from_pdf_template(
             fontname=body_render_font_bold,
             fontsize=body_fontsize,
             align=1,  # fitz.TEXT_ALIGN_CENTER
-            color=(0, 0, 0),
+            color=SPEC_INK,
         )
-
-    # ---------- 4. QR Code ----------
-    if qr_data:
-        qr = qrcode.QRCode(version=1, box_size=10, border=1)
-        qr.add_data(qr_data)
-        qr.make(fit=True)
-        img_qr = qr.make_image(fill_color="black", back_color="white")
-        img_bytes = io.BytesIO()
-        img_qr.save(img_bytes, format="PNG")
-        
-        # Insert QR code over the exact gold placeholder bounding box
-        qr_rect = fitz.Rect(687.36, 438.78, 809.52, 566.16)
-        page.insert_image(qr_rect, stream=img_bytes.getvalue())
 
     # ---------- Save ----------
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -703,7 +891,7 @@ def generate_from_pdf_template(
 
 
 def generate_certificate(
-    template_path, template_type, output_path, data, placeholders=None, qr_data=None
+    template_path, template_type, output_path, data, placeholders=None
 ):
     """
     Generate a certificate using the appropriate method based on template type.
@@ -720,11 +908,11 @@ def generate_certificate(
     """
     if template_type.lower() in ("png", "jpg", "jpeg"):
         return generate_from_image_template(
-            template_path, output_path, data, placeholders, qr_data=qr_data
+            template_path, output_path, data, placeholders
         )
     elif template_type.lower() == "pdf":
         return generate_from_pdf_template(
-            template_path, output_path, data, placeholders, qr_data=qr_data
+            template_path, output_path, data, placeholders
         )
     else:
         raise ValueError(f"Unsupported template type: {template_type}")

@@ -1,8 +1,6 @@
+Flask
+SQLAlchemy>=2.0,<2.1
+psycopg2-binary
 Pillow
-PyMuPDF
 openpyxl
 python-dotenv
-email-validator
-qrcode[pil]
-streamlit
-sqlalchemy==2.0.35

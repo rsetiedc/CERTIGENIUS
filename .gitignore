@@ -46,3 +46,7 @@ screenlog.*
 venv/
 .venv/
 env/
+.vercel
+.env*
+node_modules/
+.env.local
